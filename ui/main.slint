@@ -1,0 +1,855 @@
+// Kōon Notes: a two-panel window in the Material You 3 look of koon-m3.
+//
+// Rust (src/app.rs) owns all state. It fills the `Notes` global and answers
+// its callbacks; this file only draws and forwards what the user does.
+
+import {
+    Badge, Body, Button, ButtonStyle, Caption, Center, Heading, Icon, IconButton, Icons, Kind, Preferences, Theme, Tr
+} from "@koon/koon.slint";
+import { ListView } from "std-widgets.slint";
+
+export { Kind, Preferences, Theme, Tr }
+
+// --- text ---
+
+// Every sentence comes from src/strings.rs, per language: `Strings.t("key")`.
+export global Strings {
+    in property <int> revision: 0;
+    pure callback lookup(key: string, revision: int) -> string;
+    public pure function t(key: string) -> string { return root.lookup(key, root.revision); }
+}
+
+global NoteIcons {
+    out property <image> add: @image-url("icons/add.svg");
+    out property <image> delete: @image-url("icons/delete.svg");
+    out property <image> search: @image-url("icons/search.svg");
+    out property <image> export: @image-url("icons/export.svg");
+    out property <image> pin: @image-url("icons/pin.svg");
+    out property <image> pin-filled: @image-url("icons/pin-filled.svg");
+}
+
+// --- state shared with Rust ---
+
+export struct NoteRow {
+    id: string,
+    title: string,
+    preview: string,
+    time: string,
+    pinned: bool,
+}
+
+export global Notes {
+    // The list as it is shown: filtered, pinned first.
+    in property <[NoteRow]> rows;
+    in property <string> active-id;
+    in property <bool> has-active;
+    in property <bool> pinned;
+    // There are no notes at all (not just no matches).
+    in property <bool> library-empty;
+    in property <string> count-text;
+
+    // Typed into by the user; Rust sets them when it replaces the text.
+    in-out property <string> search;
+    in-out property <string> title;
+    in-out property <string> body;
+    // Rust raises it to ask for the cursor in the title field.
+    in property <int> focus-title;
+
+    in property <string> save-text;
+    in property <Kind> save-kind;
+    in property <bool> save-busy;
+    in property <string> save-detail;
+    in property <string> counts-text;
+    in property <bool> show-counts;
+
+    in property <bool> toast-visible;
+    in property <string> toast-text;
+    in property <Kind> toast-kind;
+    in property <string> toast-action;
+
+    callback new-note();
+    callback open-note(id: string);
+    callback search-edited(text: string);
+    callback title-edited(text: string);
+    callback body-edited(text: string);
+    callback toggle-pin();
+    callback delete-note();
+    callback save-now();
+    callback copy-markdown();
+    callback copy-text();
+    callback export-markdown();
+    callback export-text();
+    callback toast-action-clicked();
+    callback toast-dismissed();
+}
+
+// The theme popover: Rust sets the swatches; what is chosen goes back as an index.
+export struct Swatch {
+    // The seed colour as a dot, and the colour of what is drawn on it.
+    color: color,
+    on-color: color,
+    // The key of its name in src/strings.rs.
+    name: string,
+}
+
+export global Look {
+    // System first, then the presets, in the order of `Accent::ALL`.
+    in property <[Swatch]> swatches;
+    in property <int> accent;
+    // 0 follows the desktop, 1 light, 2 dark: `Theme.appearance`.
+    callback choose-mode(index: int);
+    callback choose-accent(index: int);
+}
+
+// --- pieces ---
+
+// A single-line input. koon-m3's TextField cannot be focused from outside,
+// which the keyboard shortcuts need.
+component Field inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    in property <string> label;
+    in property <image> icon;
+    in property <length> font-size: 14px;
+    in property <int> font-weight: 400;
+    in property <bool> framed: true;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(text: string);
+    public function focus-input() { input.focus(); }
+
+    height: 44px;
+    border-radius: Theme.radius-small;
+    background: root.framed ? Theme.surface-highest : transparent;
+    border-width: root.framed ? (input.has-focus ? 2px : 1px) : 0px;
+    border-color: input.has-focus ? Theme.primary : Theme.outline;
+    HorizontalLayout {
+        padding-left: root.framed ? 12px : 0px;
+        padding-right: 12px;
+        spacing: 8px;
+        if root.icon.width > 0: VerticalLayout {
+            alignment: center;
+            Icon { source: root.icon; size: 18px; }
+        }
+        Rectangle {
+            Text {
+                width: parent.width;
+                height: parent.height;
+                visible: input.text == "";
+                text: root.placeholder;
+                color: Theme.text-muted;
+                font-size: root.font-size;
+                font-weight: root.font-weight;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            input := TextInput {
+                width: parent.width;
+                height: parent.height;
+                color: Theme.text;
+                font-size: root.font-size;
+                font-weight: root.font-weight;
+                single-line: true;
+                vertical-alignment: center;
+                selection-background-color: Theme.primary;
+                selection-foreground-color: Theme.on-primary;
+                accessible-role: text-input;
+                accessible-label: root.label;
+                edited => { root.edited(self.text); }
+            }
+        }
+    }
+}
+
+// The note's text: wrapped, scrolling, quick. Only what is needed for typing.
+component Editor inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> label;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(text: string);
+    public function focus-input() { input.focus(); }
+
+    property <length> pad: 24px;
+    property <length> line: input.font-size * 1.6;
+
+    flick := Flickable {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        interactive: false;
+        content-height: max(self.height, input.preferred-height + 2 * root.pad);
+        // A click below the last line puts the cursor in the text.
+        Rectangle {
+            width: flick.width;
+            height: flick.content-height;
+            TouchArea {
+                mouse-cursor: MouseCursor.text;
+                clicked => { input.focus(); }
+            }
+        }
+        input := TextInput {
+            x: root.pad;
+            y: root.pad;
+            width: flick.width - 2 * root.pad - 8px;
+            height: max(flick.height - 2 * root.pad, self.preferred-height);
+            color: Theme.text;
+            font-size: 15px;
+            wrap: word-wrap;
+            single-line: false;
+            selection-background-color: Theme.primary;
+            selection-foreground-color: Theme.on-primary;
+            accessible-role: text-input;
+            accessible-label: root.label;
+            edited => { root.edited(self.text); }
+            // Keep the cursor in view while typing.
+            cursor-position-changed(position) => {
+                if (root.pad + position.y + flick.content-y < 8px) {
+                    flick.content-y = 8px - root.pad - position.y;
+                } else if (root.pad + position.y + root.line + flick.content-y > flick.height - 8px) {
+                    flick.content-y = flick.height - 8px - root.pad - position.y - root.line;
+                }
+            }
+        }
+    }
+    // The thumb, as in koon-m3's Page.
+    bar := Rectangle {
+        property <float> ratio: flick.height / max(1px, flick.content-height);
+        property <length> travel: root.height - thumb.height;
+        property <length> range: flick.content-height - flick.height;
+        visible: self.ratio < 0.999;
+        x: parent.width - 10px;
+        width: 10px;
+        thumb := Rectangle {
+            x: 3px;
+            width: 5px;
+            height: max(36px, root.height * bar.ratio);
+            y: bar.range <= 0px ? 0px : bar.travel * (-flick.content-y / bar.range);
+            border-radius: 2.5px;
+            background: Theme.text-muted.with-alpha(drag.pressed ? 0.8 : drag.has-hover ? 0.6 : 0.35);
+        }
+        drag := TouchArea {
+            property <length> start;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) { self.start = flick.content-y; }
+            }
+            moved => {
+                flick.content-y = clamp(
+                    self.start - (self.mouse-y - self.pressed-y) / bar.travel * bar.range,
+                    -bar.range, 0px);
+            }
+        }
+    }
+}
+
+component NoteItem inherits Rectangle {
+    in property <NoteRow> note;
+    in property <bool> selected;
+    callback clicked();
+
+    height: 72px;
+    accessible-role: button;
+    accessible-label: root.note.title;
+    accessible-description: root.note.preview;
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.clicked(); }
+
+    Rectangle {
+        y: 2px;
+        height: parent.height - 4px;
+        border-radius: Theme.radius-item;
+        background: root.selected ? Theme.primary-container : touch.has-hover ? Theme.surface-high : transparent;
+        animate background { duration: Theme.fast; }
+        VerticalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 3px;
+            alignment: center;
+            HorizontalLayout {
+                spacing: 6px;
+                if root.note.pinned: VerticalLayout {
+                    alignment: center;
+                    Icon { source: NoteIcons.pin-filled; size: 14px; colorize: Theme.primary; }
+                }
+                Text {
+                    text: root.note.title;
+                    color: Theme.text;
+                    font-size: 14px;
+                    font-weight: 600;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    accessible-role: none;
+                }
+                Text {
+                    text: root.note.time;
+                    color: Theme.text-muted;
+                    font-size: 11.5px;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+            Text {
+                text: root.note.preview;
+                color: Theme.text-muted;
+                font-size: 12.5px;
+                overflow: elide;
+                min-width: 0px;
+                accessible-role: none;
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
+    }
+}
+
+// The "+" button: a filled circle in the accent colour.
+component AddButton inherits Rectangle {
+    in property <string> label;
+    callback clicked();
+    width: 44px;
+    height: 44px;
+    border-radius: 22px;
+    background: Theme.primary;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Theme.text;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    // The state layer, as koon-m3's buttons have.
+    Rectangle {
+        border-radius: parent.border-radius;
+        background: Theme.on-primary;
+        opacity: touch.pressed ? 0.16 : touch.has-hover ? 0.08 : 0;
+        animate opacity { duration: Theme.fast; }
+    }
+    Icon {
+        source: NoteIcons.add;
+        size: 22px;
+        colorize: Theme.on-primary;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// One of System / Light / Dark. Selected is a neutral raised chip: the strong
+// accent stays for the primary action, the open note, the pin and focus rings.
+component ModeChoice inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> selected;
+    callback clicked();
+    height: 60px;
+    border-radius: Theme.radius-item;
+    background: root.selected ? Theme.surface-highest : touch.has-hover ? Theme.surface-highest.with-alpha(0.5) : transparent;
+    border-width: focus.has-focus ? 2px : 1px;
+    border-color: focus.has-focus ? Theme.primary : root.selected ? Theme.text-muted : Theme.outline;
+    accessible-role: radio-button;
+    accessible-label: root.text;
+    accessible-checked: root.selected;
+    accessible-action-default => { root.clicked(); }
+    VerticalLayout {
+        alignment: center;
+        spacing: 4px;
+        HorizontalLayout {
+            alignment: center;
+            Icon { source: root.icon; size: 20px; colorize: root.selected ? Theme.text : Theme.text-muted; }
+        }
+        Text {
+            text: root.text;
+            color: root.selected ? Theme.text : Theme.text-muted;
+            font-size: 12px;
+            font-weight: root.selected ? 600 : 400;
+            horizontal-alignment: center;
+            accessible-role: none;
+        }
+    }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A round colour sample: the seed of one accent.
+component SwatchDot inherits Rectangle {
+    in property <Swatch> swatch;
+    in property <bool> selected;
+    in property <bool> is-system;
+    in property <string> label;
+    callback clicked();
+    width: 40px;
+    height: 40px;
+    border-radius: 20px;
+    border-width: 2px;
+    border-color: focus.has-focus ? Theme.primary : root.selected ? Theme.text : transparent;
+    accessible-role: radio-button;
+    accessible-label: root.label;
+    accessible-checked: root.selected;
+    accessible-action-default => { root.clicked(); }
+    Rectangle {
+        x: 4px;
+        y: 4px;
+        width: parent.width - 8px;
+        height: parent.height - 8px;
+        border-radius: self.width / 2;
+        background: root.swatch.color;
+        Icon {
+            visible: root.selected || root.is-system;
+            source: root.selected ? Icons.check : Icons.auto;
+            size: 18px;
+            colorize: root.swatch.on-color;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+        }
+    }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component MenuItem inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+    height: 40px;
+    border-radius: Theme.radius-small;
+    background: touch.has-hover ? Theme.surface-highest : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    Body {
+        x: 12px;
+        width: parent.width - 24px;
+        text: root.text;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A message that goes away by itself, with an optional action (Undo).
+component Toast inherits Rectangle {
+    in property <string> text;
+    in property <Kind> kind;
+    in property <string> action;
+    callback action-clicked();
+    callback dismissed();
+
+    height: 52px;
+    border-radius: Theme.radius-item;
+    background: Theme.surface-highest;
+    border-width: 1px;
+    border-color: Theme.outline;
+    accessible-role: groupbox;
+    accessible-label: root.text;
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 8px;
+        spacing: 10px;
+        Center { Icon { source: Icons.for-kind(root.kind); size: 20px; colorize: Theme.kind-color(root.kind); } }
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: 14px;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            accessible-role: none;
+        }
+        if root.action != "": Center {
+            Button {
+                text: root.action;
+                style: ButtonStyle.plain;
+                clicked => { root.action-clicked(); }
+            }
+        }
+        Center {
+            IconButton {
+                icon: Icons.close;
+                label: Tr.t("common.close");
+                clicked => { root.dismissed(); }
+            }
+        }
+    }
+}
+
+// --- the window ---
+
+export component NotesWindow inherits Window {
+    // Copies `text` to the clipboard, through a hidden input.
+    public function copy-to-clipboard(text: string) {
+        clipboard.text = text;
+        clipboard.select-all();
+        clipboard.copy();
+    }
+
+    // Raised by Rust: the cursor goes to the title.
+    property <int> focus-title: Notes.focus-title;
+    changed focus-title => { title.focus-input(); }
+
+    title: Strings.t("app.title");
+    preferred-width: 960px;
+    preferred-height: 640px;
+    min-width: 640px;
+    min-height: 420px;
+    background: Theme.background;
+    default-font-size: 14px;
+
+    // Ctrl+<letter>. Slint reports the letter itself (upper case with Shift), never a control code.
+    pure function chord(event: KeyEvent, key: string) -> bool {
+        return event.modifiers.control && !event.modifiers.alt && event.text.to-lowercase() == key;
+    }
+
+    scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        init => { self.focus(); }
+        // Before the text fields see the key, so the shortcuts work in them too.
+        capture-key-pressed(event) => {
+            if (root.chord(event, "n") && !event.modifiers.shift) {
+                Notes.new-note();
+                return EventResult.accept;
+            }
+            if ((root.chord(event, "f") || root.chord(event, "k")) && !event.modifiers.shift) {
+                search.focus-input();
+                return EventResult.accept;
+            }
+            if (root.chord(event, "s") && !event.modifiers.shift) {
+                Notes.save-now();
+                return EventResult.accept;
+            }
+            if (root.chord(event, "p") && event.modifiers.shift) {
+                Notes.toggle-pin();
+                return EventResult.accept;
+            }
+            if (event.text == Key.Escape && (search.has-focus || Notes.search != "")) {
+                Notes.search = "";
+                Notes.search-edited("");
+                if (Notes.has-active) { editor.focus-input(); } else { scope.focus(); }
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+
+        HorizontalLayout {
+            // --- sidebar ---
+            Rectangle {
+                // About a third of the window, between 240 and 360 px.
+                preferred-width: 300px;
+                min-width: 240px;
+                max-width: 360px;
+                horizontal-stretch: 0.4;
+                background: Theme.rail;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        search := Field {
+                            text <=> Notes.search;
+                            icon: NoteIcons.search;
+                            placeholder: Strings.t("search.placeholder");
+                            label: Strings.t("search.label");
+                            horizontal-stretch: 1;
+                            edited(text) => { Notes.search-edited(text); }
+                        }
+                        Center {
+                            AddButton {
+                                label: Strings.t("note.new");
+                                clicked => { Notes.new-note(); }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        ListView {
+                            width: parent.width;
+                            height: parent.height;
+                            for item in Notes.rows: NoteItem {
+                                note: item;
+                                selected: item.id == Notes.active-id;
+                                clicked => { Notes.open-note(item.id); }
+                            }
+                        }
+                        if Notes.rows.length == 0: VerticalLayout {
+                            alignment: center;
+                            spacing: 6px;
+                            padding: 16px;
+                            Heading {
+                                text: Notes.library-empty ? Strings.t("list.empty") : Strings.t("list.no_results");
+                                horizontal-alignment: center;
+                                color: Theme.text-muted;
+                            }
+                            Caption {
+                                text: Notes.library-empty ? Strings.t("list.empty_hint") : Strings.t("list.no_results_hint");
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Center { Caption { text: Notes.count-text; overflow: elide; } }
+                        Rectangle { horizontal-stretch: 1; }
+                        Center {
+                            anchor := Rectangle {
+                                width: 40px;
+                                height: 40px;
+                                IconButton {
+                                    icon: Icons.tune;
+                                    label: Strings.t("theme.open");
+                                    clicked => { theme-popover.show(); }
+                                }
+                                // Opens upwards, and stays inside the window when the sidebar is narrow.
+                                theme-popover := PopupWindow {
+                                    x: max(40px - self.width, 12px - anchor.absolute-position.x);
+                                    y: -self.height - 4px;
+                                    width: 288px;
+                                    height: 304px;
+                                    // Several colours can be tried before it is put away.
+                                    close-policy: close-on-click-outside;
+                                    Rectangle {
+                                        border-radius: Theme.radius-item;
+                                        border-width: 1px;
+                                        border-color: Theme.outline;
+                                        background: Theme.surface-high;
+                                        VerticalLayout {
+                                            padding: 16px;
+                                            spacing: 8px;
+                                            Body { text: Strings.t("theme.title"); font-weight: 600; height: 24px; accessible-role: none; }
+                                            Caption { text: Strings.t("theme.mode"); }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                ModeChoice {
+                                                    text: Strings.t("theme.system");
+                                                    icon: Icons.auto;
+                                                    selected: Theme.appearance == 0;
+                                                    clicked => { Look.choose-mode(0); }
+                                                }
+                                                ModeChoice {
+                                                    text: Strings.t("theme.light");
+                                                    icon: Icons.light;
+                                                    selected: Theme.appearance == 1;
+                                                    clicked => { Look.choose-mode(1); }
+                                                }
+                                                ModeChoice {
+                                                    text: Strings.t("theme.dark");
+                                                    icon: Icons.dark;
+                                                    selected: Theme.appearance == 2;
+                                                    clicked => { Look.choose-mode(2); }
+                                                }
+                                            }
+                                            Caption { text: Strings.t("theme.accent"); }
+                                            Rectangle {
+                                                height: 96px;
+                                                for swatch[i] in Look.swatches: SwatchDot {
+                                                    x: Math.mod(i, 4) * (parent.width / 4) + (parent.width / 4 - self.width) / 2;
+                                                    y: Math.floor(i / 4) * 48px;
+                                                    swatch: swatch;
+                                                    selected: i == Look.accent;
+                                                    is-system: i == 0;
+                                                    label: Strings.t(swatch.name);
+                                                    clicked => { Look.choose-accent(i); }
+                                                }
+                                            }
+                                            Caption {
+                                                text: Look.swatches.length > Look.accent ? Strings.t(Look.swatches[Look.accent].name) : "";
+                                                color: Theme.text;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- editor pane ---
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 380px;
+                background: Theme.surface;
+
+                VerticalLayout {
+                    visible: Notes.has-active;
+                    HorizontalLayout {
+                        padding-left: 24px;
+                        padding-right: 12px;
+                        padding-top: 14px;
+                        padding-bottom: 4px;
+                        spacing: 2px;
+                        title := Field {
+                            text <=> Notes.title;
+                            framed: false;
+                            font-size: 22px;
+                            font-weight: 600;
+                            placeholder: Strings.t("title.placeholder");
+                            label: Strings.t("title.label");
+                            horizontal-stretch: 1;
+                            edited(text) => { Notes.title-edited(text); }
+                        }
+                        Center {
+                            IconButton {
+                                icon: Notes.pinned ? NoteIcons.pin-filled : NoteIcons.pin;
+                                label: Notes.pinned ? Strings.t("action.unpin") : Strings.t("action.pin");
+                                clicked => { Notes.toggle-pin(); }
+                            }
+                        }
+                        Center {
+                            Rectangle {
+                                width: 40px;
+                                height: 40px;
+                                IconButton {
+                                    icon: NoteIcons.export;
+                                    label: Strings.t("action.export");
+                                    clicked => { menu.show(); }
+                                }
+                                menu := PopupWindow {
+                                    x: 40px - self.width;
+                                    y: 44px;
+                                    width: 240px;
+                                    height: 4 * 40px + 16px;
+                                    Rectangle {
+                                        border-radius: Theme.radius-item;
+                                        border-width: 1px;
+                                        border-color: Theme.outline;
+                                        background: Theme.surface-high;
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            MenuItem {
+                                                text: Strings.t("menu.copy_md");
+                                                clicked => { menu.close(); Notes.copy-markdown(); }
+                                            }
+                                            MenuItem {
+                                                text: Strings.t("menu.copy_text");
+                                                clicked => { menu.close(); Notes.copy-text(); }
+                                            }
+                                            MenuItem {
+                                                text: Strings.t("menu.export_md");
+                                                clicked => { menu.close(); Notes.export-markdown(); }
+                                            }
+                                            MenuItem {
+                                                text: Strings.t("menu.export_txt");
+                                                clicked => { menu.close(); Notes.export-text(); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Center {
+                            IconButton {
+                                icon: NoteIcons.delete;
+                                label: Strings.t("action.delete");
+                                clicked => { Notes.delete-note(); }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        Text {
+                            x: 24px;
+                            y: 24px;
+                            visible: Notes.body == "";
+                            text: Strings.t("body.placeholder");
+                            color: Theme.text-muted;
+                            font-size: 15px;
+                        }
+                        editor := Editor {
+                            width: parent.width;
+                            height: parent.height;
+                            text <=> Notes.body;
+                            label: Strings.t("body.label");
+                            edited(text) => { Notes.body-edited(text); }
+                        }
+                    }
+                    // The status bar.
+                    Rectangle {
+                        height: 38px;
+                        HorizontalLayout {
+                            padding-left: 24px;
+                            padding-right: 24px;
+                            spacing: 10px;
+                            Center { Badge { text: Notes.save-text; kind: Notes.save-kind; busy: Notes.save-busy; } }
+                            Center {
+                                Caption {
+                                    visible: Notes.save-detail != "";
+                                    text: Notes.save-detail;
+                                    color: Theme.danger;
+                                    overflow: elide;
+                                    wrap: no-wrap;
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            if Notes.show-counts: Center { Caption { text: Notes.counts-text; wrap: no-wrap; } }
+                        }
+                    }
+                }
+
+                // Nothing is open.
+                if !Notes.has-active: VerticalLayout {
+                    alignment: center;
+                    spacing: 6px;
+                    padding: 24px;
+                    Heading { text: Strings.t("pane.empty"); horizontal-alignment: center; color: Theme.text-muted; }
+                    Caption { text: Strings.t("pane.empty_hint"); horizontal-alignment: center; }
+                }
+            }
+        }
+
+        if Notes.toast-visible: Toast {
+            width: min(parent.width - 32px, 520px);
+            x: (parent.width - self.width) / 2;
+            y: parent.height - self.height - 56px;
+            text: Notes.toast-text;
+            kind: Notes.toast-kind;
+            action: Notes.toast-action;
+            action-clicked => { Notes.toast-action-clicked(); }
+            dismissed => { Notes.toast-dismissed(); }
+        }
+    }
+
+    // Slint has no clipboard call of its own; a TextInput copies its selection.
+    clipboard := TextInput {
+        visible: false;
+        width: 0px;
+        height: 0px;
+    }
+}

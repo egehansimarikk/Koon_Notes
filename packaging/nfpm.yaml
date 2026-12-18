@@ -1,0 +1,61 @@
+# Used by .github/workflows/release.yml to build the .deb and .rpm.
+# VERSION is set by the workflow from Cargo.toml.
+name: koon-notes
+arch: amd64
+platform: linux
+version: ${VERSION}
+release: "1"
+section: utils
+priority: optional
+maintainer: egehansimarikk <noreply@github.com>
+description: |
+  Fast, lightweight Markdown notes for Kōon OS and other Linux desktops.
+  Notes are plain .md files in a folder: no database, no cloud, no accounts.
+vendor: Kōon
+homepage: https://github.com/egehansimarikk/Koon_Notes
+license: GPL-3.0-or-later
+
+contents:
+  - src: target/release/koon-notes
+    dst: /usr/bin/koon-notes
+    file_info:
+      mode: 0755
+  - src: assets/koon-notes.desktop
+    dst: /usr/share/applications/koon-notes.desktop
+    file_info:
+      mode: 0644
+  - src: assets/koon-notes.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/koon-notes.svg
+    file_info:
+      mode: 0644
+  - src: README.md
+    dst: /usr/share/doc/koon-notes/README.md
+    file_info:
+      mode: 0644
+  - src: LICENSE
+    dst: /usr/share/doc/koon-notes/LICENSE
+    file_info:
+      mode: 0644
+
+# Slint loads Wayland, X11, GL and fontconfig at run time, so these are
+# declared by hand.
+overrides:
+  deb:
+    depends:
+      - libc6
+      - libfontconfig1
+      - libfreetype6
+      - libxkbcommon0
+      - libegl1
+    recommends:
+      - libwayland-client0
+      - libxkbcommon-x11-0
+  rpm:
+    depends:
+      - fontconfig
+      - freetype
+      - libxkbcommon
+      - mesa-libEGL
+    recommends:
+      - libwayland-client
+      - libxkbcommon-x11

@@ -1,0 +1,50 @@
+[package]
+name = "koon-notes"
+description = "Fast, lightweight Markdown notes for Kōon OS (Rust + Slint, Material You 3)"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+# Slint 1.19 (via koon-m3) needs it.
+rust-version = "1.95"
+
+[dependencies]
+# Material You 3 components and theme, shared with the other Kōon apps, and
+# their translations. Both come from the same koon-apps release.
+koon-m3 = { git = "https://github.com/egehansimarikk/koon-apps", tag = "v0.2.1" }
+koon-i18n = { git = "https://github.com/egehansimarikk/koon-apps", tag = "v0.2.1" }
+# Only for `ThemePalette`, which `koon_m3::appearance::Colors::new` takes (same release, already in the build).
+koon-ipc = { git = "https://github.com/egehansimarikk/koon-apps", tag = "v0.2.1" }
+# The same features as koon-apps' workspace, so Cargo builds Slint only once.
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-femtovg",
+    "renderer-software",
+    "accessibility",
+    "unstable-winit-030",
+] }
+tokio = { version = "1.54", default-features = false, features = ["time", "sync"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[dev-dependencies]
+koon-m3 = { git = "https://github.com/egehansimarikk/koon-apps", tag = "v0.2.1", features = ["testing"] }
+
+[build-dependencies]
+slint-build = "1.19"
+serde_json = "1"
+
+[lints.rust]
+unused = { level = "warn", priority = -1 }
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,136 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  NFPM_VERSION: "2.49.2"
+
+jobs:
+  build:
+    name: build (x86_64)
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version from Cargo.toml
+        id: meta
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          if [ -z "$version" ]; then
+            echo "::error::could not read the version from Cargo.toml"
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/install-build-deps
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Install nfpm
+        run: |
+          base="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}"
+          archive="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          curl -fsSL -O "${base}/${archive}" -O "${base}/checksums.txt"
+          grep " ${archive}\$" checksums.txt | sha256sum -c -
+          sudo tar -xzf "${archive}" -C /usr/local/bin nfpm
+          rm -f "${archive}" checksums.txt
+          nfpm --version
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p dist
+
+          # a) portable tarball
+          name="koon-notes-${VERSION}-x86_64-linux"
+          mkdir -p "stage/${name}/assets"
+          install -m755 target/release/koon-notes "stage/${name}/koon-notes"
+          install -m644 assets/koon-notes.desktop assets/koon-notes.svg "stage/${name}/assets/"
+          install -m644 README.md LICENSE "stage/${name}/"
+          tar -C stage -czf "dist/${name}.tar.gz" "${name}"
+
+          # b) Debian/Ubuntu and c) Fedora/RPM
+          nfpm package --config packaging/nfpm.yaml --packager deb \
+            --target "dist/koon-notes_${VERSION}_amd64.deb"
+          nfpm package --config packaging/nfpm.yaml --packager rpm \
+            --target "dist/koon-notes-${VERSION}-1.x86_64.rpm"
+
+          ls -l dist
+
+      - name: Smoke test the packages
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          dpkg-deb --contents "dist/koon-notes_${VERSION}_amd64.deb"
+          tar -tzf "dist/koon-notes-${VERSION}-x86_64-linux.tar.gz"
+          target/release/koon-notes --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: koon-notes-packages
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: publish GitHub Release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: koon-notes-packages
+          path: dist
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- *.tar.gz *.deb *.rpm | tee SHA256SUMS.txt
+
+      - name: Release notes from CHANGELOG
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          awk -v v="${VERSION}" '
+            $0 ~ "^## \\[" v "\\]" { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "No CHANGELOG section for ${VERSION}; using generated notes only." > release-notes.md
+          fi
+          cat release-notes.md
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          body_path: release-notes.md
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/SHA256SUMS.txt

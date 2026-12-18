@@ -1,0 +1,17 @@
+#!/usr/bin/env xdg-open
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Kōon Notes
+GenericName=Notes
+Name[tr]=Kōon Notlar
+GenericName[tr]=Notlar
+Comment=Fast, lightweight Markdown notes
+Comment[tr]=Hızlı ve hafif Markdown notları
+Exec=koon-notes
+Icon=koon-notes
+Terminal=false
+Categories=Utility;Office;TextEditor;
+Keywords=notes;markdown;memo;text;
+StartupNotify=true
+StartupWMClass=koon-notes
